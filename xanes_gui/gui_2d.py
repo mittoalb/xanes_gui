@@ -938,6 +938,42 @@ class ScanWorker(QThread):
             time.sleep(0.5)
         self.log.emit(f"    QGMax: timed out after {timeout:.0f}s")
 
+    _CAM_RESTORE = ("cam_image_mode_pv", "cam_num_images_pv", "cam_acquire_time_pv")
+
+    def _snapshot_camera(self):
+        """Camera settings before the scan (image mode, number of images,
+        exposure, acquiring?) so they can be put back at the end."""
+        snap = {}
+        for key in self._CAM_RESTORE + ("cam_acquire_pv",):
+            pv = (self.pvs.get(key) or "").strip()
+            if pv:
+                v = epics.caget(pv, timeout=2.0, use_monitor=False)
+                if v is not None:
+                    snap[key] = v
+        return snap
+
+    def _restore_camera(self, snap):
+        """Put the camera back as it was before the scan: image mode, number
+        of images, exposure, and acquisition restarted if it was running.
+        Without a snapshot: Continuous mode."""
+        try:
+            if "cam_image_mode_pv" not in snap:
+                snap = dict(snap, cam_image_mode_pv=2)        # Continuous
+            for key in self._CAM_RESTORE:
+                if key in snap:
+                    self._put(self.pvs[key], snap[key], wait=True, timeout=5.0)
+            mode = {0: "Single", 1: "Multiple", 2: "Continuous"}.get(
+                int(snap["cam_image_mode_pv"]), snap["cam_image_mode_pv"])
+            msg = f"Camera restored: {mode} mode"
+            if int(snap.get("cam_acquire_pv", 0) or 0):
+                self._put(self.pvs["cam_acquire_pv"], 1, wait=False)
+                msg += ", acquiring"
+            if "cam_acquire_time_pv" in snap:
+                msg += f", exposure {float(snap['cam_acquire_time_pv']):g} s"
+            self.log.emit(msg)
+        except Exception as ex:
+            self.log.emit(f"WARNING: could not restore the camera settings: {ex}")
+
     def _configure_camera_once(self):
         """Set NumImages/ImageMode/AcquireTime a single time at scan start
         instead of on every frame."""
@@ -1059,8 +1095,19 @@ class ScanWorker(QThread):
             return _NoScanStatus()
 
     def run(self):
-        last_path = ""
         self._status = _NoScanStatus()
+        try:
+            cam_before = self._snapshot_camera()
+        except Exception as ex:
+            cam_before = {}
+            self.log.emit(f"WARNING: could not read the camera settings: {ex}")
+        try:
+            self._run_iterations()
+        finally:
+            self._restore_camera(cam_before)
+
+    def _run_iterations(self):
+        last_path = ""
         try:
             repeat_count = max(1, int(self.params.get("repeat_count", 1) or 1))
             interval_s = float(self.params.get("repeat_interval_s", 0.0) or 0.0)
