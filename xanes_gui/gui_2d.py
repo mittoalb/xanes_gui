@@ -1465,7 +1465,18 @@ class Xanes2DGui(QMainWindow):
         # Energy range
         energy_box = QGroupBox("Energy range (eV)")
         elay = QVBoxLayout()
-        row = QHBoxLayout()
+        mrow = QHBoxLayout()
+        self.method_manual = QRadioButton("Manual (Start/End/Step)")
+        self.method_custom = QRadioButton("Custom energy array")
+        self.method_manual.setChecked(True)
+        mrow.addWidget(self.method_manual)
+        mrow.addWidget(self.method_custom)
+        mrow.addStretch()
+        elay.addLayout(mrow)
+        self._custom_energies_eV = None
+        self.manual_frame = QWidget()
+        row = QHBoxLayout(self.manual_frame)
+        row.setContentsMargins(0, 0, 0, 0)
         row.addWidget(QLabel("Start:"))
         self.e_start = QLineEdit("8000")
         row.addWidget(self.e_start)
@@ -1475,7 +1486,23 @@ class Xanes2DGui(QMainWindow):
         row.addWidget(QLabel("Step:"))
         self.e_step = QLineEdit("10")
         row.addWidget(self.e_step)
-        elay.addLayout(row)
+        elay.addWidget(self.manual_frame)
+        self.custom_frame = QWidget()
+        crow = QHBoxLayout(self.custom_frame)
+        crow.setContentsMargins(0, 0, 0, 0)
+        self.btn_load_custom = QPushButton("Load from CSV/TXT")
+        self.btn_load_custom.setToolTip(
+            "One energy per row (first column used). Values < 100 are "
+            "taken as keV, otherwise eV.")
+        self.btn_load_custom.clicked.connect(self._load_custom_energies)
+        crow.addWidget(self.btn_load_custom)
+        self.btn_edit_table = QPushButton("Edit Table")
+        self.btn_edit_table.clicked.connect(self._edit_energy_table)
+        crow.addWidget(self.btn_edit_table)
+        crow.addStretch()
+        self.custom_frame.hide()
+        elay.addWidget(self.custom_frame)
+        self.method_manual.toggled.connect(self._on_energy_method_change)
         self.energy_info = QLabel("")
         self.energy_info.setStyleSheet("color: cyan;")
         elay.addWidget(self.energy_info)
@@ -1802,7 +1829,95 @@ class Xanes2DGui(QMainWindow):
         if d:
             self.save_dir.setText(d)
 
+    def _on_energy_method_change(self):
+        custom = self.method_custom.isChecked()
+        self.manual_frame.setVisible(not custom)
+        self.custom_frame.setVisible(custom)
+        self._update_energy_info()
+
+    @staticmethod
+    def _to_eV(values):
+        """Energies in eV; a table whose values are all < 100 is keV."""
+        arr = np.asarray(values, dtype=float).flatten()
+        if arr.size and np.all(np.abs(arr) < 100):
+            arr = arr * 1000.0
+        return arr
+
+    def _set_custom_energies(self, values):
+        arr = self._to_eV(values)
+        if arr.size == 0:
+            raise ValueError("No energy values found")
+        if not np.all(np.isfinite(arr)) or np.any(arr <= 0):
+            raise ValueError("Energies must be finite and > 0")
+        self._custom_energies_eV = [round(float(x), 4) for x in arr]
+        self._update_energy_info()
+
+    def _load_custom_energies(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Select energy file (one value per line)", "",
+            "Text files (*.txt *.csv *.dat);;All files (*.*)")
+        if not path:
+            return
+        try:
+            data = np.loadtxt(path, delimiter=",") if path.lower().endswith(".csv") \
+                else np.loadtxt(path)
+            data = np.atleast_1d(data)
+            if data.ndim == 2:
+                data = data[:, 0]
+            self._set_custom_energies(data)
+            self.log(f"Loaded {len(self._custom_energies_eV)} custom energy "
+                     f"points from {os.path.basename(path)}")
+        except Exception as ex:
+            QMessageBox.critical(self, "Load error",
+                                 f"Failed to load energy file:\n{ex}")
+            self.log(f"Error loading custom energies: {ex}")
+
+    def _edit_energy_table(self):
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Edit Energy Table")
+        dialog.resize(400, 500)
+        layout = QVBoxLayout(dialog)
+        layout.addWidget(QLabel(
+            "Enter energy values (one per line, in eV; "
+            "values < 100 are taken as keV):"))
+        text_edit = QTextEdit()
+        if self._custom_energies_eV:
+            text_edit.setPlainText(
+                "\n".join(f"{e:.4f}" for e in self._custom_energies_eV))
+        layout.addWidget(text_edit)
+        btns = QHBoxLayout()
+        save_btn = QPushButton("Save")
+        cancel_btn = QPushButton("Cancel")
+
+        def save_and_close():
+            try:
+                vals = []
+                for i, line in enumerate(
+                        text_edit.toPlainText().splitlines(), 1):
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        vals.append(float(line))
+                    except ValueError:
+                        raise ValueError(
+                            f"Line {i}: '{line}' is not a valid number")
+                self._set_custom_energies(vals)
+                self.log(f"Set {len(self._custom_energies_eV)} custom energy points")
+                dialog.accept()
+            except Exception as ex:
+                QMessageBox.critical(dialog, "Parse error", str(ex))
+
+        save_btn.clicked.connect(save_and_close)
+        cancel_btn.clicked.connect(dialog.reject)
+        btns.addWidget(save_btn)
+        btns.addWidget(cancel_btn)
+        layout.addLayout(btns)
+        dialog.exec_()
+
     def _energies_eV(self):
+        if self.method_custom.isChecked():
+            return list(self._custom_energies_eV or [])
         try:
             s = float(self.e_start.text())
             e = float(self.e_end.text())
@@ -1821,7 +1936,9 @@ class Xanes2DGui(QMainWindow):
     def _update_energy_info(self):
         energies = self._energies_eV()
         if not energies:
-            self.energy_info.setText("—")
+            self.energy_info.setText(
+                "No custom energies loaded" if self.method_custom.isChecked()
+                else "—")
             return
         self.energy_info.setText(
             f"{len(energies)} points, {energies[0]:.2f} → {energies[-1]:.2f} eV")
@@ -1916,7 +2033,7 @@ class Xanes2DGui(QMainWindow):
             )
         self.log(f"{len(energies)} energies, "
                  f"{energies[0]:.2f} → {energies[-1]:.2f} eV "
-                 f"(step {scan['energies_eV'][1] - scan['energies_eV'][0] if len(energies) > 1 else 0:.2f} eV)")
+                 f"(first step {scan['energies_eV'][1] - scan['energies_eV'][0] if len(energies) > 1 else 0:.2f} eV)")
         k = params.get("ref_every_n", 1)
         refs = [j for j in range(1, len(energies) + 1)
                 if (j - 1) % k == 0 or j == len(energies)]
@@ -2019,6 +2136,8 @@ class Xanes2DGui(QMainWindow):
                 "e_start": self.e_start.text(),
                 "e_end": self.e_end.text(),
                 "e_step": self.e_step.text(),
+                "energy_method": "custom" if self.method_custom.isChecked() else "manual",
+                "custom_energies_eV": self._custom_energies_eV,
                 "exposure": self.exposure.text(),
                 "motor_settle": self.motor_settle.text(),
                 "post_energy_settle": self.post_energy_settle.text(),
@@ -2070,6 +2189,13 @@ class Xanes2DGui(QMainWindow):
         self.e_start.setText(sc.get("e_start", self.e_start.text()))
         self.e_end.setText(sc.get("e_end", self.e_end.text()))
         self.e_step.setText(sc.get("e_step", self.e_step.text()))
+        try:
+            if sc.get("custom_energies_eV"):
+                self._set_custom_energies(sc["custom_energies_eV"])
+        except Exception as ex:
+            self.log(f"Ignoring saved custom energies: {ex}")
+        self.method_custom.setChecked(
+            sc.get("energy_method") == "custom" and bool(self._custom_energies_eV))
         self.exposure.setText(sc.get("exposure", self.exposure.text()))
         self.motor_settle.setText(sc.get("motor_settle", self.motor_settle.text()))
         self.post_energy_settle.setText(sc.get("post_energy_settle", self.post_energy_settle.text()))
@@ -2137,6 +2263,7 @@ class Xanes2DGui(QMainWindow):
             QMessageBox.warning(self, "Input error", "Window / step must be numeric.")
             return
         edge_eV = e_keV * 1000.0
+        self.method_manual.setChecked(True)
         self.e_start.setText(f"{edge_eV - window:.2f}")
         self.e_end.setText(f"{edge_eV + window:.2f}")
         self.e_step.setText(f"{step:g}")
